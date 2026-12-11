@@ -1,0 +1,49 @@
+DISMEMBERMENT MOD - Opposing Force & Blue Shift
+================================================
+
+ONE-TIME SETUP (skip if you already have these)
+-----------------------------------------------
+This mod runs on top of the free, official community "Updated" versions of
+Opposing Force and Blue Shift. Install the one(s) you want first:
+
+  Opposing Force Updated: https://github.com/twhl-community/halflife-op4-updated/releases
+  Blue Shift Updated:     https://github.com/twhl-community/halflife-bs-updated/releases
+
+Follow the INSTALL.md that comes with them. After that you should have a
+"halflife_op4_updated" and/or "halflife_bs_updated" folder in your Half-Life folder.
+
+
+INSTALLING THE MOD
+------------------
+1. Optional: back up these files so you can undo the mod later:
+     halflife_op4_updated\dlls\hl.dll
+     halflife_op4_updated\cl_dlls\client.dll
+     halflife_op4_updated\delta.lst
+   (and the same three files in halflife_bs_updated)
+
+2. Copy the "halflife_op4_updated" and "halflife_bs_updated" folders from this
+   download into your Half-Life folder, usually:
+     C:\Program Files (x86)\Steam\steamapps\common\Half-Life
+   When Windows asks, choose "Replace the files in the destination".
+   (If you only have one of the games, just copy that game's folder.)
+
+3. Start the Updated mod the same way you did before. It shows up in your
+   Steam library after a Steam restart. The gore is on straight away.
+
+
+SETTINGS (type in the console, ~ key)
+-------------------------------------
+  dismember_enable 0/1       turn the whole mod off/on
+  dismember_aliens 0/1       gore for aliens
+  dismember_chance 0.75      chance a killing hit takes a limb off (0-1)
+  dismember_threshold 30     damage needed to sever a limb (lower = more often)
+  dismember_corpses 0/1      shoot limbs/chunks off corpses
+  dismember_spurt_time 3     seconds the stump keeps spurting blood
+
+The game's own low-violence settings (violence_hgibs / violence_agibs) also turn the gore off.
+
+
+UNINSTALLING
+------------
+Put back the 3 backed-up files per game. Or re-extract the official Updated
+release over the folder.

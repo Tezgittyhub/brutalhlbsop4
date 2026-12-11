@@ -1,0 +1,1328 @@
+diff --git a/cl_dll/StudioModelRenderer.cpp b/cl_dll/StudioModelRenderer.cpp
+index 3edcd49..b81757b 100644
+--- a/cl_dll/StudioModelRenderer.cpp
++++ b/cl_dll/StudioModelRenderer.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include "StudioModelRenderer.h"
+ #include "GameStudioModelRenderer.h"
++#include "dismember_client.h"
+ 
+ extern cvar_t* tfc_newmodels;
+ 
+@@ -996,6 +997,9 @@ void CStudioModelRenderer::StudioSetupBones()
+ 			ConcatTransforms((*m_plighttransform)[parent], bonematrix, (*m_plighttransform)[i]);
+ 		}
+ 	}
++
++	// Dismemberment mod: hide severed parts / isolate flying limbs
++	Dismember_ApplyToBones(m_pCurrentEntity, m_pStudioHeader, *m_pbonetransform, *m_plighttransform);
+ }
+ 
+ 
+diff --git a/cl_dll/dismember_client.h b/cl_dll/dismember_client.h
+new file mode 100644
+index 0000000..b55d6a7
+--- /dev/null
++++ b/cl_dll/dismember_client.h
+@@ -0,0 +1,102 @@
++/***
++ * Dismemberment mod - client side.
++ *
++ * Hides severed body parts by collapsing their bones (and every child bone)
++ * onto the joint they were cut at, so no new models are needed.
++ * For a flying limb entity it does the reverse: keeps only the limb and
++ * re-centres it on the entity origin so it tumbles around its own joint.
++ *
++ * Include this in StudioModelRenderer.cpp after the existing includes, and call
++ * Dismember_ApplyToBones() as the very last statement of
++ * CStudioModelRenderer::StudioSetupBones().
++ ***/
++
++#pragma once
++
++#include "dismember_shared.h"
++
++inline void Dismember_CollapseBone(float m[3][4], const float pos[3])
++{
++	for (int r = 0; r < 3; ++r)
++	{
++		m[r][0] = m[r][1] = m[r][2] = 0.0f;
++		m[r][3] = pos[r];
++	}
++}
++
++inline void Dismember_CollapseSubtree(studiohdr_t* hdr, float (*mats)[3][4], int root)
++{
++	const float joint[3] = {mats[root][0][3], mats[root][1][3], mats[root][2][3]};
++
++	for (int i = 0; i < hdr->numbones; ++i)
++	{
++		if (Dismember_IsInSubtree(hdr, i, root))
++			Dismember_CollapseBone(mats[i], joint);
++	}
++}
++
++inline void Dismember_ApplyToArray(cl_entity_t* ent, studiohdr_t* hdr, float (*mats)[3][4], int mask)
++{
++	if ((mask & DISMEMBER_LIMBGIB) == 0)
++	{
++		for (int slot = 0; slot < DISMEMBER_MAX_CUTS; ++slot)
++		{
++			const int bone = Dismember_GetCut(mask, slot);
++			if (bone >= 0 && bone < hdr->numbones)
++				Dismember_CollapseSubtree(hdr, mats, bone);
++		}
++		return;
++	}
++
++	// Flying limb: slot 0 is the limb, slots 1..3 are parts already cut off it.
++	const float origin[3] = {ent->origin[0], ent->origin[1], ent->origin[2]};
++	const int root = Dismember_GetCut(mask, 0);
++
++	if (root < 0 || root >= hdr->numbones)
++	{
++		for (int i = 0; i < hdr->numbones; ++i)
++			Dismember_CollapseBone(mats[i], origin);
++		return;
++	}
++
++	for (int slot = 1; slot < DISMEMBER_MAX_CUTS; ++slot)
++	{
++		const int bone = Dismember_GetCut(mask, slot);
++		if (bone >= 0 && bone < hdr->numbones && Dismember_IsInSubtree(hdr, bone, root))
++			Dismember_CollapseSubtree(hdr, mats, bone);
++	}
++
++	const float shift[3] = {
++		origin[0] - mats[root][0][3],
++		origin[1] - mats[root][1][3],
++		origin[2] - mats[root][2][3]};
++
++	for (int i = 0; i < hdr->numbones; ++i)
++	{
++		if (Dismember_IsInSubtree(hdr, i, root))
++		{
++			mats[i][0][3] += shift[0];
++			mats[i][1][3] += shift[1];
++			mats[i][2][3] += shift[2];
++		}
++		else
++		{
++			Dismember_CollapseBone(mats[i], origin);
++		}
++	}
++}
++
++inline void Dismember_ApplyToBones(cl_entity_t* ent, studiohdr_t* hdr, float (*bones)[3][4], float (*light)[3][4])
++{
++	if (!ent || !hdr || ent->player)
++		return;
++
++	const int mask = ent->curstate.iuser4;
++	if ((mask & DISMEMBER_MAGIC) == 0)
++		return;
++
++	Dismember_ApplyToArray(ent, hdr, bones, mask);
++
++	if (light && light != bones)
++		Dismember_ApplyToArray(ent, hdr, light, mask);
++}
+diff --git a/common/dismember_shared.h b/common/dismember_shared.h
+new file mode 100644
+index 0000000..5f4d069
+--- /dev/null
++++ b/common/dismember_shared.h
+@@ -0,0 +1,236 @@
++/***
++ * Dismemberment mod - shared definitions (server + client)
++ *
++ * Cuts are stored as bone indices, so any skeleton works: humans, vortigaunts,
++ * houndeyes, bullsquids, headcrabs, voltigores, Shock Troopers, etc.
++ *
++ * The server tells the client what to hide through entity_state_t::iuser4:
++ *   bits 0..27   up to 4 cut slots, 7 bits each, value = bone index + 1 (0 = empty)
++ *   bit 29       DISMEMBER_LIMBGIB - flying limb: show only the subtree of slot 0,
++ *                minus the subtrees of slots 1..3 (parts already cut off it)
++ *   bit 30       DISMEMBER_MAGIC   - value belongs to this mod
++ *
++ * Include "studio.h" before this file.
++ ***/
++
++#pragma once
++
++constexpr int DISMEMBER_MAGIC = 1 << 30;
++constexpr int DISMEMBER_LIMBGIB = 1 << 29;
++constexpr int DISMEMBER_MAX_CUTS = 4;
++constexpr int DISMEMBER_MAX_BONE = 126; // 7 bits, 0 reserved for "empty"
++
++//---------------------------------------------------------
++// Mask encoding
++//---------------------------------------------------------
++inline int Dismember_GetCut(int mask, int slot)
++{
++	return ((mask >> (slot * 7)) & 0x7F) - 1;
++}
++
++inline int Dismember_CutCount(int mask)
++{
++	if ((mask & DISMEMBER_MAGIC) == 0)
++		return 0;
++	int count = 0;
++	for (int slot = 0; slot < DISMEMBER_MAX_CUTS; ++slot)
++	{
++		if (Dismember_GetCut(mask, slot) >= 0)
++			++count;
++	}
++	return count;
++}
++
++// Returns the new mask, or the unchanged mask if every slot is taken.
++inline int Dismember_AddCut(int mask, int bone)
++{
++	if (bone < 0 || bone > DISMEMBER_MAX_BONE)
++		return mask;
++	if ((mask & DISMEMBER_MAGIC) == 0)
++		mask = DISMEMBER_MAGIC;
++	for (int slot = 0; slot < DISMEMBER_MAX_CUTS; ++slot)
++	{
++		if (Dismember_GetCut(mask, slot) < 0)
++			return mask | ((bone + 1) << (slot * 7));
++	}
++	return mask;
++}
++
++//---------------------------------------------------------
++// Skeleton helpers
++//---------------------------------------------------------
++inline const mstudiobone_t* Dismember_Bones(const studiohdr_t* hdr)
++{
++	return reinterpret_cast<const mstudiobone_t*>(reinterpret_cast<const unsigned char*>(hdr) + hdr->boneindex);
++}
++
++// True if 'bone' is 'root' or one of its descendants.
++inline bool Dismember_IsInSubtree(const studiohdr_t* hdr, int bone, int root)
++{
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	for (int guard = 0; bone >= 0 && guard < MAXSTUDIOBONES; ++guard)
++	{
++		if (bone == root)
++			return true;
++		bone = bones[bone].parent;
++	}
++	return false;
++}
++
++inline int Dismember_SubtreeSize(const studiohdr_t* hdr, int root)
++{
++	int count = 0;
++	for (int i = 0; i < hdr->numbones; ++i)
++	{
++		if (Dismember_IsInSubtree(hdr, i, root))
++			++count;
++	}
++	return count;
++}
++
++inline int Dismember_ChildCount(const studiohdr_t* hdr, int bone)
++{
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	int count = 0;
++	for (int i = 0; i < hdr->numbones; ++i)
++	{
++		if (bones[i].parent == bone)
++			++count;
++	}
++	return count;
++}
++
++inline char Dismember_Lower(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
++}
++
++inline bool Dismember_NameEquals(const char* a, const char* b)
++{
++	for (;; ++a, ++b)
++	{
++		if (Dismember_Lower(*a) != Dismember_Lower(*b))
++			return false;
++		if (*a == '\0')
++			return true;
++	}
++}
++
++inline bool Dismember_NameContains(const char* name, const char* word)
++{
++	for (; *name; ++name)
++	{
++		const char* n = name;
++		const char* w = word;
++		while (*w && Dismember_Lower(*n) == Dismember_Lower(*w))
++		{
++			++n;
++			++w;
++		}
++		if (*w == '\0')
++			return true;
++	}
++	return false;
++}
++
++inline int Dismember_FindBone(const studiohdr_t* hdr, const char* name)
++{
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	for (int i = 0; i < hdr->numbones; ++i)
++	{
++		if (Dismember_NameEquals(bones[i].name, name))
++			return i;
++	}
++	return -1;
++}
++
++//---------------------------------------------------------
++// Choosing where to cut
++//---------------------------------------------------------
++enum DismemberBoneKind
++{
++	DBONE_OTHER = 0,
++	DBONE_LIMB,  // named limb root: a hit anywhere below it cuts here
++	DBONE_HEAD,  // head: only cut when the head itself is hit
++	DBONE_TRUNK, // body core: never cut, stop searching here
++};
++
++inline DismemberBoneKind Dismember_BoneKind(const studiohdr_t* hdr, int bone)
++{
++	static const char* const kLimbs[] =
++		{
++			"Bip01 L UpperArm", "Bip01 R UpperArm", "Bip01 L Arm", "Bip01 R Arm",
++			"Bip01 L Thigh", "Bip01 R Thigh", "Bip01 L Leg", "Bip01 R Leg",
++			"Bip01 Tail"};
++
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	const char* name = bones[bone].name;
++
++	if (bones[bone].parent < 0)
++		return DBONE_TRUNK;
++
++	for (const char* limb : kLimbs)
++	{
++		if (Dismember_NameEquals(name, limb))
++			return DBONE_LIMB;
++	}
++
++	if (Dismember_NameEquals(name, "Bip01 Head"))
++		return DBONE_HEAD;
++
++	if (Dismember_NameContains(name, "spine") || Dismember_NameContains(name, "pelvis") || Dismember_NameContains(name, "neck") || Dismember_NameContains(name, "clavicle"))
++		return DBONE_TRUNK;
++
++	return DBONE_OTHER;
++}
++
++// An unnamed appendage: a branch off a bone with several children, at least 2 bones long,
++// and no more than 30% of the skeleton (tentacles, tails, extra claws, alien legs).
++inline bool Dismember_IsAutoLimb(const studiohdr_t* hdr, int bone)
++{
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	const int parent = bones[bone].parent;
++	if (parent < 0 || bones[parent].parent < 0)
++		return false;
++	if (Dismember_ChildCount(hdr, parent) < 2)
++		return false;
++
++	const int size = Dismember_SubtreeSize(hdr, bone);
++	const int maxSize = hdr->numbones * 3 / 10;
++	return size >= 2 && size <= (maxSize > 2 ? maxSize : 2);
++}
++
++// Given the bone that was hit, returns the bone to cut at, or -1 if it's not a severable part.
++inline int Dismember_ChooseCutBone(const studiohdr_t* hdr, int hitBone)
++{
++	if (!hdr || hitBone < 0 || hitBone >= hdr->numbones)
++		return -1;
++
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	int bestAuto = -1;
++
++	for (int bone = hitBone, guard = 0; bone >= 0 && guard < MAXSTUDIOBONES; bone = bones[bone].parent, ++guard)
++	{
++		switch (Dismember_BoneKind(hdr, bone))
++		{
++		case DBONE_LIMB:
++			return bone <= DISMEMBER_MAX_BONE ? bone : -1;
++
++		case DBONE_HEAD:
++			// Tentacles/jaws growing out of a head come off on their own.
++			if (bone == hitBone || bestAuto < 0)
++				return bone <= DISMEMBER_MAX_BONE ? bone : -1;
++			return bestAuto;
++
++		case DBONE_TRUNK:
++			return bestAuto;
++
++		default:
++			if (Dismember_IsAutoLimb(hdr, bone) && bone <= DISMEMBER_MAX_BONE)
++				bestAuto = bone;
++			break;
++		}
++	}
++
++	return bestAuto;
++}
+diff --git a/dlls/agrunt.cpp b/dlls/agrunt.cpp
+index 41b3a32..206f9ac 100644
+--- a/dlls/agrunt.cpp
++++ b/dlls/agrunt.cpp
+@@ -17,6 +17,7 @@
+ //=========================================================
+ 
+ #include "extdll.h"
++#include "dismember.h"
+ #include "util.h"
+ #include "cbase.h"
+ #include "monsters.h"
+@@ -259,6 +260,8 @@ void CAGrunt::TraceAttack(entvars_t* pevAttacker, float flDamage, Vector vecDir,
+ 		TraceBleed(flDamage, vecDir, ptr, bitsDamageType);
+ 	}
+ 
++	// Dismemberment mod
++	Dismember::RecordHit(this, ptr, flDamage, bitsDamageType, vecDir);
+ 	AddMultiDamage(pevAttacker, this, flDamage, bitsDamageType);
+ }
+ 
+diff --git a/dlls/barnacle.cpp b/dlls/barnacle.cpp
+index dad170d..3ff26cd 100644
+--- a/dlls/barnacle.cpp
++++ b/dlls/barnacle.cpp
+@@ -17,6 +17,7 @@
+ //=========================================================
+ 
+ #include "extdll.h"
++#include "dismember.h"
+ #include "util.h"
+ #include "cbase.h"
+ #include "monsters.h"
+@@ -329,6 +330,9 @@ void CBarnacle::BarnacleThink()
+ //=========================================================
+ void CBarnacle::Killed(entvars_t* pevAttacker, int iGib)
+ {
++	// Dismemberment mod (this monster skips CBaseMonster::Killed)
++	Dismember::OnKilled(this);
++
+ 	CBaseMonster* pVictim;
+ 
+ 	pev->solid = SOLID_NOT;
+diff --git a/dlls/client.cpp b/dlls/client.cpp
+index 4810787..43dbfbf 100644
+--- a/dlls/client.cpp
++++ b/dlls/client.cpp
+@@ -1352,6 +1352,10 @@ int AddToFullPack(struct entity_state_s* state, int e, edict_t* ent, edict_t* ho
+ 	state->framerate = ent->v.framerate;
+ 	state->body = ent->v.body;
+ 
++	// Dismemberment mod: severed-part mask for monsters, corpses and flying limbs
++	if (0 == player)
++		state->iuser4 = ent->v.iuser4;
++
+ 	for (i = 0; i < 4; i++)
+ 	{
+ 		state->controller[i] = ent->v.controller[i];
+diff --git a/dlls/combat.cpp b/dlls/combat.cpp
+index 7938779..e2d5b9f 100644
+--- a/dlls/combat.cpp
++++ b/dlls/combat.cpp
+@@ -21,6 +21,7 @@
+ */
+ 
+ #include "extdll.h"
++#include "dismember.h"
+ #include "util.h"
+ #include "cbase.h"
+ #include "monsters.h"
+@@ -586,6 +587,10 @@ Killed
+ */
+ void CBaseMonster::Killed(entvars_t* pevAttacker, int iGib)
+ {
++	// Dismemberment mod: sever limbs / splatter small creatures
++	if (!HasMemory(bits_MEMORY_KILLED) && !ShouldGibMonster(iGib) && Dismember::OnKilled(this))
++		iGib = GIB_ALWAYS;
++
+ 	unsigned int cCount = 0;
+ 	bool fDone = false;
+ 
+@@ -1320,6 +1325,9 @@ void CBaseMonster::TraceAttack(entvars_t *pevAttacker, float flDamage, Vector ve
+ //=========================================================
+ void CBaseMonster::TraceAttack(entvars_t* pevAttacker, float flDamage, Vector vecDir, TraceResult* ptr, int bitsDamageType)
+ {
++	// Dismemberment mod
++	Dismember::RecordHit(this, ptr, flDamage, bitsDamageType, vecDir);
++
+ 	if (0 != pev->takedamage)
+ 	{
+ 		m_LastHitGroup = ptr->iHitgroup;
+diff --git a/dlls/dismember.cpp b/dlls/dismember.cpp
+new file mode 100644
+index 0000000..5ca54e2
+--- /dev/null
++++ b/dlls/dismember.cpp
+@@ -0,0 +1,716 @@
++/***
++ * Dismemberment mod - server side.
++ *
++ * For every hit it works out which bone was struck (from the hit group on humans,
++ * or the nearest skeleton segment on anything else) and which limb that belongs to.
++ * When the monster dies (or a corpse is shot hard enough), that limb is severed:
++ *   - the corpse gets the cut bone in pev->iuser4, which the client uses to hide it
++ *   - a "dismember_limb" entity is spawned showing only that limb, flung away
++ *   - blood bursts from the stump and keeps spurting for a few seconds
++ *
++ * Extra gore that also covers creatures without severable parts:
++ *   - flesh chunks and a blood burst on heavy kills and on corpse hits
++ *   - small creatures (headcrabs, rats...) splatter on a heavy hit
++ ***/
++
++#include "extdll.h"
++#include "util.h"
++#include "cbase.h"
++#include "monsters.h"
++#include "basemonster.h"
++#include "studio.h"
++
++#include <iterator>
++
++#include "dismember_shared.h"
++#include "dismember.h"
++
++namespace
++{
++cvar_t dismember_enable = {"dismember_enable", "1", FCVAR_SERVER};
++cvar_t dismember_aliens = {"dismember_aliens", "1", FCVAR_SERVER};
++cvar_t dismember_threshold = {"dismember_threshold", "30", FCVAR_SERVER};
++cvar_t dismember_chance = {"dismember_chance", "0.75", FCVAR_SERVER};
++cvar_t dismember_blast = {"dismember_blast", "50", FCVAR_SERVER};
++cvar_t dismember_corpses = {"dismember_corpses", "1", FCVAR_SERVER};
++cvar_t dismember_chunks = {"dismember_chunks", "1", FCVAR_SERVER};
++cvar_t dismember_splat = {"dismember_splat", "40", FCVAR_SERVER};
++cvar_t dismember_splat_size = {"dismember_splat_size", "24", FCVAR_SERVER};
++cvar_t dismember_limb_life = {"dismember_limb_life", "30", FCVAR_SERVER};
++cvar_t dismember_max_limbs = {"dismember_max_limbs", "24", FCVAR_SERVER};
++cvar_t dismember_spurt_time = {"dismember_spurt_time", "3", FCVAR_SERVER};
++
++constexpr int kEligibleDamage = DMG_BULLET | DMG_SLASH | DMG_CLUB | DMG_BLAST | DMG_CRUSH | DMG_ENERGYBEAM | DMG_ALWAYSGIB;
++
++// Bosses and scripted creatures whose fights or scenes would break.
++const char* const kExcludedClasses[] =
++	{
++		"monster_nihilanth",
++		"monster_geneworm",
++		"monster_pitworm",
++		"monster_pitworm_up",
++		"monster_tentacle",
++		"monster_tentaclemaw",
++		"monster_gargantua",
++		"monster_bigmomma",
++		"monster_gman",
++};
++
++const char* const kFleshSounds[] =
++	{
++		"debris/flesh1.wav",
++		"debris/flesh2.wav",
++		"debris/flesh3.wav",
++		"debris/flesh5.wav",
++		"debris/flesh6.wav",
++		"debris/flesh7.wav",
++};
++
++constexpr int kHumanGibCount = 6; // hgibs.mdl: body 0 is the skull, 1..5 are chunks
++constexpr int kAlienGibCount = 4; // agibs.mdl: bodies 0..3
++
++constexpr int kMaxTracked = 2048;
++constexpr int kMaxHitBones = 8;
++
++struct HitRecord
++{
++	float time = -1.0f;
++	int cutBone[kMaxHitBones] = {};
++	float cutDamage[kMaxHitBones] = {};
++	int numCuts = 0;
++	float total = 0.0f;
++	int bits = 0;
++	Vector dir;
++	Vector pos;
++};
++
++HitRecord g_Hits[kMaxTracked];
++float g_NextChunkTime[kMaxTracked];
++
++bool GibsAllowed(int bloodColor)
++{
++	if (bloodColor == DONT_BLEED)
++		return false;
++	if (bloodColor == BLOOD_COLOR_RED)
++		return CVAR_GET_FLOAT("violence_hgibs") != 0;
++	if (dismember_aliens.value <= 0)
++		return false;
++	return CVAR_GET_FLOAT("violence_agibs") != 0;
++}
++
++bool IsExcluded(CBaseMonster* monster)
++{
++	if ((monster->pev->flags & FL_CLIENT) != 0)
++		return true;
++	for (auto name : kExcludedClasses)
++	{
++		if (FClassnameIs(monster->pev, name))
++			return true;
++	}
++	return false;
++}
++
++studiohdr_t* GetStudioHeader(CBaseEntity* entity)
++{
++	return static_cast<studiohdr_t*>(GET_MODEL_PTR(entity->edict()));
++}
++
++int TrackedIndex(CBaseEntity* entity)
++{
++	const int index = ENTINDEX(entity->edict());
++	return (index > 0 && index < kMaxTracked) ? index : -1;
++}
++
++// Humans have proper hit groups; use them to pick the named limb directly.
++int BoneFromHitgroup(studiohdr_t* hdr, int hitgroup)
++{
++	const char* a = nullptr;
++	const char* b = nullptr;
++
++	switch (hitgroup)
++	{
++	case HITGROUP_HEAD:
++		a = "Bip01 Head";
++		break;
++	case HITGROUP_LEFTARM:
++		a = "Bip01 L UpperArm";
++		b = "Bip01 L Arm";
++		break;
++	case HITGROUP_RIGHTARM:
++		a = "Bip01 R UpperArm";
++		b = "Bip01 R Arm";
++		break;
++	case HITGROUP_LEFTLEG:
++		a = "Bip01 L Thigh";
++		b = "Bip01 L Leg";
++		break;
++	case HITGROUP_RIGHTLEG:
++		a = "Bip01 R Thigh";
++		b = "Bip01 R Leg";
++		break;
++	default:
++		return -1;
++	}
++
++	int bone = Dismember_FindBone(hdr, a);
++	if (bone < 0 && b)
++		bone = Dismember_FindBone(hdr, b);
++	return bone;
++}
++
++// Finds the bone whose segment (parent joint -> child joint) is closest to the hit point.
++int BoneFromPosition(CBaseMonster* monster, studiohdr_t* hdr, const Vector& hitPos)
++{
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	const int count = hdr->numbones < MAXSTUDIOBONES ? hdr->numbones : MAXSTUDIOBONES;
++
++	Vector pos[MAXSTUDIOBONES];
++	Vector angles;
++	for (int i = 0; i < count; ++i)
++		GET_BONE_POSITION(monster->edict(), i, pos[i], angles);
++
++	int best = -1;
++	float bestDist = 1e9f;
++
++	for (int i = 0; i < count; ++i)
++	{
++		const int parent = bones[i].parent;
++		if (parent < 0)
++			continue;
++
++		const Vector seg = pos[i] - pos[parent];
++		const float len2 = DotProduct(seg, seg);
++		float t = 1.0f;
++		if (len2 > 0.01f)
++		{
++			t = DotProduct(hitPos - pos[parent], seg) / len2;
++			t = t < 0 ? 0 : (t > 1 ? 1 : t);
++		}
++
++		const float dist = (pos[parent] + seg * t - hitPos).Length();
++		if (dist < bestDist)
++		{
++			bestDist = dist;
++			// The far end of a segment belongs to the child bone (e.g. the head past the neck).
++			best = t > 0.9f ? i : parent;
++		}
++	}
++
++	return best;
++}
++
++bool IsAlreadyCut(studiohdr_t* hdr, int mask, int bone)
++{
++	if ((mask & DISMEMBER_MAGIC) == 0)
++		return false;
++	for (int slot = 0; slot < DISMEMBER_MAX_CUTS; ++slot)
++	{
++		const int cut = Dismember_GetCut(mask, slot);
++		if (cut >= 0 && Dismember_IsInSubtree(hdr, bone, cut))
++			return true;
++	}
++	return false;
++}
++} // namespace
++
++//=========================================================
++// Flying limb
++//=========================================================
++class CDismemberLimb : public CBaseEntity
++{
++public:
++	int ObjectCaps() override { return (CBaseEntity::ObjectCaps() & ~FCAP_ACROSS_TRANSITION) | FCAP_DONT_SAVE; }
++
++	void LimbTouch(CBaseEntity* pOther);
++	void LimbThink();
++
++	static void Create(CBaseMonster* monster, int limbMask, const Vector& pos, const Vector& dir);
++
++	int m_bloodColor = DONT_BLEED;
++	int m_decals = 0;
++	float m_dieTime = 0;
++	float m_dripUntil = 0;
++	float m_nextSound = 0;
++};
++
++LINK_ENTITY_TO_CLASS(dismember_limb, CDismemberLimb);
++
++static void EnforceLimbLimit()
++{
++	const int maxLimbs = static_cast<int>(dismember_max_limbs.value);
++
++	for (;;)
++	{
++		int count = 0;
++		CDismemberLimb* oldest = nullptr;
++
++		CBaseEntity* ent = nullptr;
++		while ((ent = UTIL_FindEntityByClassname(ent, "dismember_limb")) != nullptr)
++		{
++			auto limb = static_cast<CDismemberLimb*>(ent);
++			if ((limb->pev->flags & FL_KILLME) != 0)
++				continue;
++			++count;
++			if (!oldest || limb->m_dieTime < oldest->m_dieTime)
++				oldest = limb;
++		}
++
++		if (count < maxLimbs || !oldest)
++			return;
++
++		UTIL_Remove(oldest);
++	}
++}
++
++void CDismemberLimb::Create(CBaseMonster* monster, int limbMask, const Vector& pos, const Vector& dir)
++{
++	EnforceLimbLimit();
++
++	CDismemberLimb* limb = GetClassPtr((CDismemberLimb*)nullptr);
++	limb->pev->classname = MAKE_STRING("dismember_limb");
++
++	SET_MODEL(limb->edict(), STRING(monster->pev->model));
++
++	limb->pev->movetype = MOVETYPE_BOUNCE;
++	limb->pev->solid = SOLID_SLIDEBOX;
++	limb->pev->friction = 0.55f;
++	limb->pev->owner = monster->edict();
++
++	UTIL_SetSize(limb->pev, Vector(-2, -2, -2), Vector(2, 2, 2));
++	UTIL_SetOrigin(limb->pev, pos);
++
++	// Freeze the pose the monster was in when the part came off.
++	limb->pev->angles = monster->pev->angles;
++	limb->pev->sequence = monster->pev->sequence;
++	limb->pev->frame = monster->pev->frame;
++	limb->pev->framerate = 0;
++	limb->pev->animtime = gpGlobals->time;
++	limb->pev->body = monster->pev->body;
++	limb->pev->skin = monster->pev->skin;
++	limb->pev->scale = monster->pev->scale;
++
++	limb->pev->iuser4 = limbMask;
++
++	limb->pev->velocity = dir * RANDOM_FLOAT(150, 300) + Vector(RANDOM_FLOAT(-60, 60), RANDOM_FLOAT(-60, 60), RANDOM_FLOAT(140, 240));
++	limb->pev->avelocity = Vector(RANDOM_FLOAT(-400, 400), RANDOM_FLOAT(-400, 400), RANDOM_FLOAT(-400, 400));
++
++	limb->m_bloodColor = monster->BloodColor();
++	limb->m_decals = 5;
++	limb->m_dieTime = gpGlobals->time + dismember_limb_life.value;
++	limb->m_dripUntil = gpGlobals->time + 2.0f;
++
++	limb->SetTouch(&CDismemberLimb::LimbTouch);
++	limb->SetThink(&CDismemberLimb::LimbThink);
++	limb->pev->nextthink = gpGlobals->time + 0.1f;
++}
++
++void CDismemberLimb::LimbTouch(CBaseEntity* pOther)
++{
++	if ((pev->flags & FL_ONGROUND) != 0)
++	{
++		pev->velocity = pev->velocity * 0.8f;
++		pev->avelocity = pev->avelocity * 0.5f;
++	}
++
++	if (m_decals > 0 && pev->velocity.Length() > 50)
++	{
++		TraceResult tr;
++		const Vector start = pev->origin + Vector(0, 0, 8);
++		UTIL_TraceLine(start, start + Vector(0, 0, -24), ignore_monsters, edict(), &tr);
++		UTIL_BloodDecalTrace(&tr, m_bloodColor);
++		--m_decals;
++	}
++
++	if (gpGlobals->time >= m_nextSound && pev->velocity.Length() > 80)
++	{
++		EMIT_SOUND(edict(), CHAN_VOICE, kFleshSounds[RANDOM_LONG(0, std::size(kFleshSounds) - 1)], 0.6f, ATTN_NORM);
++		m_nextSound = gpGlobals->time + 0.4f;
++	}
++}
++
++void CDismemberLimb::LimbThink()
++{
++	if (gpGlobals->time < m_dieTime)
++	{
++		if ((pev->flags & FL_ONGROUND) != 0 && pev->velocity.Length() < 10)
++			pev->avelocity = g_vecZero;
++
++		if (gpGlobals->time < m_dripUntil)
++			UTIL_BloodDrips(pev->origin, Vector(0, 0, -1), m_bloodColor, 20);
++
++		pev->nextthink = gpGlobals->time + 0.25f;
++		return;
++	}
++
++	if (pev->rendermode == kRenderNormal)
++	{
++		pev->rendermode = kRenderTransTexture;
++		pev->renderamt = 255;
++	}
++
++	pev->renderamt -= 15;
++	if (pev->renderamt <= 0)
++	{
++		UTIL_Remove(this);
++		return;
++	}
++
++	pev->nextthink = gpGlobals->time + 0.1f;
++}
++
++//=========================================================
++// Stump blood spurt
++//=========================================================
++class CDismemberSpurt : public CBaseEntity
++{
++public:
++	int ObjectCaps() override { return (CBaseEntity::ObjectCaps() & ~FCAP_ACROSS_TRANSITION) | FCAP_DONT_SAVE; }
++
++	void SpurtThink();
++
++	static void Start(CBaseMonster* monster, int bone, int bloodColor);
++
++	EHANDLE m_hMonster;
++	int m_bone = -1;
++	int m_bloodColor = DONT_BLEED;
++	float m_startTime = 0;
++	float m_endTime = 0;
++};
++
++LINK_ENTITY_TO_CLASS(dismember_spurt, CDismemberSpurt);
++
++void CDismemberSpurt::Start(CBaseMonster* monster, int bone, int bloodColor)
++{
++	if (dismember_spurt_time.value <= 0)
++		return;
++
++	CDismemberSpurt* spurt = GetClassPtr((CDismemberSpurt*)nullptr);
++	spurt->pev->classname = MAKE_STRING("dismember_spurt");
++	spurt->pev->movetype = MOVETYPE_NONE;
++	spurt->pev->solid = SOLID_NOT;
++	UTIL_SetOrigin(spurt->pev, monster->pev->origin);
++
++	spurt->m_hMonster = monster;
++	spurt->m_bone = bone;
++	spurt->m_bloodColor = bloodColor;
++	spurt->m_startTime = gpGlobals->time;
++	spurt->m_endTime = gpGlobals->time + dismember_spurt_time.value;
++
++	spurt->SetThink(&CDismemberSpurt::SpurtThink);
++	spurt->pev->nextthink = gpGlobals->time + 0.1f;
++}
++
++void CDismemberSpurt::SpurtThink()
++{
++	CBaseEntity* monster = m_hMonster;
++
++	if (!monster || gpGlobals->time >= m_endTime)
++	{
++		UTIL_Remove(this);
++		return;
++	}
++
++	studiohdr_t* hdr = GetStudioHeader(monster);
++	if (!hdr || m_bone < 0 || m_bone >= hdr->numbones)
++	{
++		UTIL_Remove(this);
++		return;
++	}
++
++	Vector joint, angles;
++	GET_BONE_POSITION(monster->edict(), m_bone, joint, angles);
++
++	// Spray outward along the limb direction (parent bone -> cut joint).
++	Vector dir(0, 0, 1);
++	const mstudiobone_t* bones = Dismember_Bones(hdr);
++	if (bones[m_bone].parent >= 0)
++	{
++		Vector parentPos;
++		GET_BONE_POSITION(monster->edict(), bones[m_bone].parent, parentPos, angles);
++		const Vector delta = joint - parentPos;
++		if (delta.Length() > 0.1f)
++			dir = delta.Normalize();
++	}
++
++	dir = (dir + Vector(RANDOM_FLOAT(-0.2f, 0.2f), RANDOM_FLOAT(-0.2f, 0.2f), RANDOM_FLOAT(0.0f, 0.3f))).Normalize();
++
++	const float frac = 1.0f - (gpGlobals->time - m_startTime) / (m_endTime - m_startTime);
++	UTIL_BloodStream(joint, dir, m_bloodColor, static_cast<int>(40 + 120 * frac));
++
++	if (RANDOM_LONG(0, 3) == 0)
++		UTIL_BloodDrips(joint, dir, m_bloodColor, 30);
++
++	// Pulse like a heartbeat, slowing down as it fades.
++	pev->nextthink = gpGlobals->time + 0.15f + 0.35f * (1.0f - frac);
++}
++
++//=========================================================
++// Gore
++//=========================================================
++
++// Throws a few flesh chunks plus a blood burst from the wound.
++static void ChunkBurst(CBaseMonster* monster, const Vector& pos, const Vector& dir, int count)
++{
++	const int bloodColor = monster->BloodColor();
++	if (dismember_chunks.value <= 0 || !GibsAllowed(bloodColor))
++		return;
++
++	const bool human = bloodColor == BLOOD_COLOR_RED;
++
++	for (int i = 0; i < count; ++i)
++	{
++		CGib* gib = GetClassPtr((CGib*)nullptr);
++		gib->Spawn(human ? "models/hgibs.mdl" : "models/agibs.mdl");
++		gib->pev->body = human ? RANDOM_LONG(1, kHumanGibCount - 1) : RANDOM_LONG(0, kAlienGibCount - 1);
++		gib->pev->origin = pos;
++		gib->pev->velocity = dir * RANDOM_FLOAT(150, 300) + Vector(RANDOM_FLOAT(-100, 100), RANDOM_FLOAT(-100, 100), RANDOM_FLOAT(100, 250));
++		gib->pev->avelocity = Vector(RANDOM_FLOAT(100, 200), RANDOM_FLOAT(100, 300), 0);
++		gib->m_bloodColor = bloodColor;
++		gib->m_cBloodDecals = 3;
++		gib->m_lifeTime = 15;
++		gib->LimitVelocity();
++	}
++
++	UTIL_BloodStream(pos, (dir + Vector(0, 0, 0.5f)).Normalize(), bloodColor, 160);
++	UTIL_BloodDrips(pos, dir, bloodColor, 80);
++
++	TraceResult tr;
++	UTIL_TraceLine(pos, pos + dir * 128, ignore_monsters, monster->edict(), &tr);
++	UTIL_BloodDecalTrace(&tr, bloodColor);
++}
++
++static bool SeverBone(CBaseMonster* monster, int bone, const Vector& dir)
++{
++	entvars_t* pev = monster->pev;
++
++	if (IsExcluded(monster))
++		return false;
++
++	const int bloodColor = monster->BloodColor();
++	if (!GibsAllowed(bloodColor))
++		return false;
++
++	studiohdr_t* hdr = GetStudioHeader(monster);
++	if (!hdr || bone < 0 || bone >= hdr->numbones || bone > DISMEMBER_MAX_BONE)
++		return false;
++
++	if (IsAlreadyCut(hdr, pev->iuser4, bone))
++		return false;
++
++	const int newMask = Dismember_AddCut(pev->iuser4, bone);
++	if (newMask == pev->iuser4)
++		return false; // all cut slots used
++
++	// The flying limb shows this subtree minus anything already cut off it (e.g. a hand).
++	int limbMask = DISMEMBER_MAGIC | DISMEMBER_LIMBGIB | (bone + 1);
++	for (int slot = 0, used = 1; slot < DISMEMBER_MAX_CUTS && used < DISMEMBER_MAX_CUTS; ++slot)
++	{
++		const int cut = Dismember_GetCut(pev->iuser4, slot);
++		if ((pev->iuser4 & DISMEMBER_MAGIC) != 0 && cut >= 0 && Dismember_IsInSubtree(hdr, cut, bone))
++		{
++			limbMask |= (cut + 1) << (used * 7);
++			++used;
++		}
++	}
++
++	Vector joint, angles;
++	GET_BONE_POSITION(monster->edict(), bone, joint, angles);
++
++	pev->iuser4 = newMask;
++
++	CDismemberLimb::Create(monster, limbMask, joint, dir);
++
++	EMIT_SOUND(monster->edict(), CHAN_BODY, "common/bodysplat.wav", 1.0f, ATTN_NORM);
++
++	UTIL_BloodStream(joint, (dir + Vector(0, 0, 0.6f)).Normalize(), bloodColor, 200);
++	UTIL_BloodDrips(joint, dir, bloodColor, 120);
++
++	TraceResult tr;
++	UTIL_TraceLine(joint, joint + dir * 172, ignore_monsters, monster->edict(), &tr);
++	UTIL_BloodDecalTrace(&tr, bloodColor);
++
++	CDismemberSpurt::Start(monster, bone, bloodColor);
++
++	return true;
++}
++
++// Severs a random limb (used for explosions).
++static bool SeverRandom(CBaseMonster* monster, const Vector& dir)
++{
++	studiohdr_t* hdr = GetStudioHeader(monster);
++	if (!hdr)
++		return false;
++
++	int candidates[MAXSTUDIOBONES];
++	int count = 0;
++
++	for (int b = 0; b < hdr->numbones && b < MAXSTUDIOBONES; ++b)
++	{
++		const int cut = Dismember_ChooseCutBone(hdr, b);
++		if (cut < 0 || IsAlreadyCut(hdr, monster->pev->iuser4, cut))
++			continue;
++
++		bool seen = false;
++		for (int i = 0; i < count; ++i)
++			seen = seen || candidates[i] == cut;
++		if (!seen)
++			candidates[count++] = cut;
++	}
++
++	if (count == 0)
++		return false;
++
++	return SeverBone(monster, candidates[RANDOM_LONG(0, count - 1)], dir);
++}
++
++namespace Dismember
++{
++void RegisterCvars()
++{
++	CVAR_REGISTER(&dismember_enable);
++	CVAR_REGISTER(&dismember_aliens);
++	CVAR_REGISTER(&dismember_threshold);
++	CVAR_REGISTER(&dismember_chance);
++	CVAR_REGISTER(&dismember_blast);
++	CVAR_REGISTER(&dismember_corpses);
++	CVAR_REGISTER(&dismember_chunks);
++	CVAR_REGISTER(&dismember_splat);
++	CVAR_REGISTER(&dismember_splat_size);
++	CVAR_REGISTER(&dismember_limb_life);
++	CVAR_REGISTER(&dismember_max_limbs);
++	CVAR_REGISTER(&dismember_spurt_time);
++}
++
++void Precache()
++{
++	PRECACHE_MODEL("models/hgibs.mdl");
++	PRECACHE_MODEL("models/agibs.mdl");
++	PRECACHE_SOUND("common/bodysplat.wav");
++	for (auto sound : kFleshSounds)
++		PRECACHE_SOUND(sound);
++}
++
++void RecordHit(CBaseMonster* monster, TraceResult* ptr, float damage, int damageBits, const Vector& dir)
++{
++	if (!monster || !ptr || dismember_enable.value <= 0)
++		return;
++
++	if (monster->pev->takedamage == DAMAGE_NO || (damageBits & kEligibleDamage) == 0)
++		return;
++
++	if (IsExcluded(monster) || !GibsAllowed(monster->BloodColor()))
++		return;
++
++	const int index = TrackedIndex(monster);
++	if (index < 0)
++		return;
++
++	HitRecord& record = g_Hits[index];
++	if (record.time != gpGlobals->time)
++	{
++		record = HitRecord{};
++		record.time = gpGlobals->time;
++	}
++
++	record.total += damage;
++	record.bits |= damageBits;
++	record.dir = dir;
++	record.pos = ptr->vecEndPos;
++
++	// Work out which limb was hit.
++	int cutBone = -1;
++	int entry = -1;
++	if (studiohdr_t* hdr = GetStudioHeader(monster); hdr && (damageBits & DMG_BLAST) == 0)
++	{
++		int hitBone = BoneFromHitgroup(hdr, ptr->iHitgroup);
++		if (hitBone < 0)
++			hitBone = BoneFromPosition(monster, hdr, ptr->vecEndPos);
++		cutBone = Dismember_ChooseCutBone(hdr, hitBone);
++	}
++
++	if (cutBone >= 0)
++	{
++		for (int i = 0; i < record.numCuts; ++i)
++		{
++			if (record.cutBone[i] == cutBone)
++				entry = i;
++		}
++		if (entry < 0 && record.numCuts < kMaxHitBones)
++		{
++			entry = record.numCuts++;
++			record.cutBone[entry] = cutBone;
++			record.cutDamage[entry] = 0;
++		}
++		if (entry >= 0)
++			record.cutDamage[entry] += damage;
++	}
++
++	// Shooting a corpse: sever right away, no chance roll; otherwise knock chunks off it.
++	if (monster->pev->deadflag != DEAD_NO && dismember_corpses.value > 0)
++	{
++		bool severed = false;
++
++		if (entry >= 0 && record.cutDamage[entry] >= dismember_threshold.value)
++			severed = SeverBone(monster, cutBone, dir);
++		else if ((damageBits & DMG_BLAST) != 0 && record.total >= dismember_blast.value)
++			severed = SeverRandom(monster, dir);
++
++		if (!severed && damage >= 15 && gpGlobals->time >= g_NextChunkTime[index])
++		{
++			ChunkBurst(monster, ptr->vecEndPos, dir, 1);
++			g_NextChunkTime[index] = gpGlobals->time + 0.3f;
++		}
++	}
++}
++
++bool OnKilled(CBaseMonster* monster)
++{
++	if (!monster || dismember_enable.value <= 0)
++		return false;
++
++	const int index = TrackedIndex(monster);
++	if (index < 0)
++		return false;
++
++	HitRecord& record = g_Hits[index];
++	if (record.time != gpGlobals->time)
++		return false; // not killed by a traced hit this frame (falling, scripted, etc.)
++
++	record.time = -1.0f;
++
++	if (IsExcluded(monster) || !GibsAllowed(monster->BloodColor()))
++		return false;
++
++	// Small creatures just burst.
++	if (dismember_splat.value > 0 && monster->pev->size.z > 0 && monster->pev->size.z <= dismember_splat_size.value && record.total >= dismember_splat.value)
++		return true;
++
++	int severed = 0;
++
++	if ((record.bits & DMG_BLAST) != 0 && record.total >= dismember_blast.value)
++	{
++		const int count = RANDOM_LONG(1, 3);
++		for (int i = 0; i < count; ++i)
++		{
++			const Vector dir = (record.dir + Vector(RANDOM_FLOAT(-0.5f, 0.5f), RANDOM_FLOAT(-0.5f, 0.5f), RANDOM_FLOAT(0.2f, 0.8f))).Normalize();
++			if (SeverRandom(monster, dir))
++				++severed;
++		}
++	}
++
++	for (int i = 0; i < record.numCuts; ++i)
++	{
++		if (record.cutDamage[i] >= dismember_threshold.value && RANDOM_FLOAT(0, 1) <= dismember_chance.value)
++		{
++			if (SeverBone(monster, record.cutBone[i], record.dir))
++				++severed;
++		}
++	}
++
++	// Nothing came off but it was a big hit: blow chunks out of the wound instead.
++	if (severed == 0 && record.total >= dismember_threshold.value)
++		ChunkBurst(monster, record.pos, record.dir, RANDOM_LONG(1, 3));
++
++	return false;
++}
++} // namespace Dismember
+diff --git a/dlls/dismember.h b/dlls/dismember.h
+new file mode 100644
+index 0000000..b4720ab
+--- /dev/null
++++ b/dlls/dismember.h
+@@ -0,0 +1,23 @@
++/***
++ * Dismemberment mod - server side interface.
++ ***/
++
++#pragma once
++
++class CBaseMonster;
++
++namespace Dismember
++{
++// Call from GameDLLInit() in game.cpp.
++void RegisterCvars();
++
++// Call from CWorld::Precache() in world.cpp.
++void Precache();
++
++// Call at the top of CBaseMonster::TraceAttack() in combat.cpp.
++void RecordHit(CBaseMonster* monster, TraceResult* ptr, float damage, int damageBits, const Vector& dir);
++
++// Call at the top of CBaseMonster::Killed() in combat.cpp (see README for the exact line).
++// Returns true if the monster should be gibbed outright (small creatures hit hard).
++bool OnKilled(CBaseMonster* monster);
++}
+diff --git a/dlls/game.cpp b/dlls/game.cpp
+index 72d6223..475ca69 100644
+--- a/dlls/game.cpp
++++ b/dlls/game.cpp
+@@ -13,6 +13,7 @@
+ *
+ ****/
+ #include "extdll.h"
++#include "dismember.h"
+ #include "eiface.h"
+ #include "util.h"
+ #include "client.h"
+@@ -477,6 +478,8 @@ void GameDLLInit()
+ {
+ 	// Register cvars here:
+ 
++	Dismember::RegisterCvars();
++
+ 	g_psv_gravity = CVAR_GET_POINTER("sv_gravity");
+ 	g_psv_aim = CVAR_GET_POINTER("sv_aim");
+ 	g_footsteps = CVAR_GET_POINTER("mp_footsteps");
+diff --git a/dlls/leech.cpp b/dlls/leech.cpp
+index 891b3f1..285fa90 100644
+--- a/dlls/leech.cpp
++++ b/dlls/leech.cpp
+@@ -37,6 +37,7 @@
+ 
+ #include "float.h"
+ #include "extdll.h"
++#include "dismember.h"
+ #include "util.h"
+ #include "cbase.h"
+ #include "monsters.h"
+@@ -684,6 +685,9 @@ void CLeech::SwimThink()
+ 
+ void CLeech::Killed(entvars_t* pevAttacker, int iGib)
+ {
++	// Dismemberment mod (this monster skips CBaseMonster::Killed)
++	Dismember::OnKilled(this);
++
+ 	Vector vecSplatDir;
+ 	TraceResult tr;
+ 
+diff --git a/dlls/world.cpp b/dlls/world.cpp
+index 3a5dfd4..3d23b9c 100644
+--- a/dlls/world.cpp
++++ b/dlls/world.cpp
+@@ -21,6 +21,7 @@
+ */
+ 
+ #include "extdll.h"
++#include "dismember.h"
+ #include "util.h"
+ #include "cbase.h"
+ #include "nodes.h"
+@@ -508,6 +509,8 @@ void CWorld::Precache()
+ 		return;
+ 	}
+ 
++	Dismember::Precache();
++
+ 	g_pLastSpawn = NULL;
+ 
+ #if 1
+diff --git a/linux/Makefile.hldll b/linux/Makefile.hldll
+index c3f4b98..dafd540 100644
+--- a/linux/Makefile.hldll
++++ b/linux/Makefile.hldll
+@@ -39,6 +39,7 @@ HLDLL_OBJS = \
+ 	$(HLDLL_OBJ_DIR)/cbase.o \
+ 	$(HLDLL_OBJ_DIR)/client.o \
+ 	$(HLDLL_OBJ_DIR)/combat.o \
++	$(HLDLL_OBJ_DIR)/dismember.o \
+ 	$(HLDLL_OBJ_DIR)/controller.o \
+ 	$(HLDLL_OBJ_DIR)/crossbow.o \
+ 	$(HLDLL_OBJ_DIR)/crowbar.o \
+diff --git a/network/delta.lst b/network/delta.lst
+index a73a7b2..d45ab5b 100644
+--- a/network/delta.lst
++++ b/network/delta.lst
+@@ -71,6 +71,7 @@ clientdata_t none
+ 
+ entity_state_t gamedll Entity_Encode
+ {
++	DEFINE_DELTA( iuser4, DT_INTEGER, 31, 1.0 ),
+ 	DEFINE_DELTA( animtime, DT_TIMEWINDOW_8, 8, 1.0 ),
+ 	DEFINE_DELTA( frame, DT_FLOAT, 10, 4.0 ),
+ 	DEFINE_DELTA( origin[0], DT_SIGNED | DT_FLOAT, 16, 8.0 ),
+diff --git a/projects/vs2019/hldll.vcxproj b/projects/vs2019/hldll.vcxproj
+index 57a2fa4..ad687e8 100644
+--- a/projects/vs2019/hldll.vcxproj
++++ b/projects/vs2019/hldll.vcxproj
+@@ -130,6 +130,7 @@ cmd /c ""$(ProjectDir)..\..\filecopy.bat" "$(SolutionDir)../../network" "" "delt
+     <ClCompile Include="..\..\dlls\cbase.cpp" />
+     <ClCompile Include="..\..\dlls\client.cpp" />
+     <ClCompile Include="..\..\dlls\combat.cpp" />
++    <ClCompile Include="..\..\dlls\dismember.cpp" />
+     <ClCompile Include="..\..\dlls\controller.cpp" />
+     <ClCompile Include="..\..\dlls\crossbow.cpp" />
+     <ClCompile Include="..\..\dlls\crowbar.cpp" />
+diff --git a/projects/vs2019/hldll.vcxproj.filters b/projects/vs2019/hldll.vcxproj.filters
+index 9e0d2e7..2b5e84a 100644
+--- a/projects/vs2019/hldll.vcxproj.filters
++++ b/projects/vs2019/hldll.vcxproj.filters
+@@ -96,6 +96,9 @@
+     <ClCompile Include="..\..\dlls\combat.cpp">
+       <Filter>Source Files\dlls</Filter>
+     </ClCompile>
++    <ClCompile Include="..\..\dlls\dismember.cpp">
++      <Filter>Source Files\dlls</Filter>
++    </ClCompile>
+     <ClCompile Include="..\..\dlls\controller.cpp">
+       <Filter>Source Files\dlls</Filter>
+     </ClCompile>
