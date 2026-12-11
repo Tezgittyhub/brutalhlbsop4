@@ -1,0 +1,97 @@
+name: Build drop-in mod
+
+# Runs every time you upload/change files in this repository, or by hand from the Actions tab.
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Opposing Force
+            repo: twhl-community/halflife-op4-updated
+            tag: HLOP4U-V1.0.0
+            moddir: halflife_op4_updated
+          - name: Blue Shift
+            repo: twhl-community/halflife-bs-updated
+            tag: HLBSU-V1.0.0
+            moddir: halflife_bs_updated
+
+    steps:
+      - name: Get mod files
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Get ${{ matrix.name }} Updated source (${{ matrix.tag }}, matches the official release)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.tag }}
+          path: sdk
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Apply dismemberment mod
+        env:
+          PYTHONUTF8: "1"
+        run: python mod/tools/apply.py sdk mod
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x86
+
+      - name: Build client.dll and hl.dll
+        working-directory: sdk
+        run: msbuild projects/vs2019/projects.sln -t:rebuild -property:Configuration=Release -property:PlatformToolset=v143 -maxcpucount:2
+
+      - name: Package drop-in folder
+        shell: pwsh
+        run: |
+          $out = "package/${{ matrix.moddir }}"
+          New-Item -ItemType Directory -Force "$out/dlls", "$out/cl_dlls" | Out-Null
+          Copy-Item sdk/projects/vs2019/Release/hldll/hl.dll "$out/dlls/hl.dll"
+          Copy-Item sdk/projects/vs2019/Release/hl_cdll/client.dll "$out/cl_dlls/client.dll"
+          Copy-Item sdk/network/delta.lst "$out/delta.lst"
+          Get-ChildItem -Recurse package | Select-Object FullName, Length
+
+      - name: Upload ${{ matrix.name }} files
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.moddir }}
+          path: package/
+
+  package:
+    name: Make the download
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get mod files
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Collect both games
+        uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: Dismemberment-Mod
+
+      - name: Add install instructions
+        run: cp mod/INSTALL.txt Dismemberment-Mod/INSTALL.txt
+
+      - name: Upload the drop-in download
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dismemberment-Mod-DropIn
+          path: Dismemberment-Mod/
